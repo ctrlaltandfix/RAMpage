@@ -1,0 +1,519 @@
+diff --git a/src/main.js b/src/main.js
+index b2c7f18..22b7988 100644
+--- a/src/main.js
++++ b/src/main.js
+@@ -262,7 +262,11 @@ function snapshot() {
+ }
+ function push() {
+   repairLibrary();
+-  if (win && !win.isDestroyed()) win.webContents.send('lib:changed', snapshot());
++  const data = snapshot();
++  if (win && !win.isDestroyed()) win.webContents.send('lib:changed', data);
++  if (qaReady && qaWin && !qaWin.isDestroyed() && qaWin.isVisible()) {
++    qaWin.webContents.send('lib:changed', data);
++  }
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -1158,7 +1162,20 @@ function padScriptFile() {
+ 
+ let padProc = null;
+ let padBits = 0;
+-let padLastToggle = 0;
++// A Guide edge can arrive through both XInput and Chromium. Pair reports
++// from different readers, while preserving a second press from the same reader.
++let lastPadHome = null;
++function padHome(source) {
++  const now = performance.now();
++  if (lastPadHome && lastPadHome.source !== source && now - lastPadHome.time < 250) {
++    lastPadHome = null;
++    return;
++  }
++  lastPadHome = { source, time: now };
++  guidePressedAt = Date.now();
++  guideFoundRAMpageFocused = !!win && !win.isDestroyed() && win.isFocused();
++  return onHomePressed();
++}
+ let padStatus = 'not watching';
+ let padSeen = false;
+ 
+@@ -1249,15 +1266,13 @@ function onPadLine(line) {
+   const chordNow = (bits & PAD.BACK) && (bits & PAD.START);
+   const chordWas = (was & PAD.BACK) && (was & PAD.START);
+   if (went(PAD.GUIDE) || (chordNow && !chordWas)) {
+-    if (Date.now() - padLastToggle < 500) return;
+-    padLastToggle = Date.now();
+-    guidePressedAt = Date.now();
+-    guideFoundRAMpageFocused = !!win && !win.isDestroyed() && win.isFocused();
+     logLine(`Controller watch: Quick Access from the ${went(PAD.GUIDE) ? 'Xbox button' : 'View + Menu buttons'}`);
+-    return onHomePressed();
++    return padHome('native');
+   }
+   // With the bar up it never takes focus, so its keys come from here too.
+   if (!qaWin || qaWin.isDestroyed() || !qaWin.isVisible()) return;
++  // A focused toolbar already reads these buttons through the Gamepad API.
++  if (qaWin.isFocused()) return;
+   const send = (k) => qaWin.webContents.send('ui:qaKey', k);
+   if (went(PAD.LEFT)) send('left');
+   if (went(PAD.RIGHT)) send('right');
+@@ -1315,13 +1330,14 @@ function buildQuickAccessWindow() {
+   });
+   qaWin.loadFile(path.join(__dirname, 'renderer', 'index.html'), { hash: 'overlay' });
+   qaWin.setMenu(null);
+-  qaWin.webContents.once('did-finish-load', () => {
+-    qaReady = true;
+-    logLine('Quick Access window ready');
+-    if (qaPending) { qaPending = false; qaWin.webContents.send('ui:quickAccess'); }
+-  });
+   qaWin.webContents.on('did-fail-load', (_e, code, desc) => logLine(`Quick Access window failed to load: ${code} ${desc}`));
+-  qaWin.on('closed', () => { qaWin = null; qaReady = false; });
++  qaWin.on('closed', () => {
++    clearInterval(qaRaise);
++    hookQuickAccessKeys(false);
++    qaWin = null;
++    qaReady = false;
++    qaPending = false;
++  });
+   qaWin.on('show', () => { try { qaWin.setSkipTaskbar(true); } catch { /* ignore */ } });
+   qaWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+   return qaWin;
+@@ -1487,7 +1503,10 @@ function gameCoveringScreen() {
+ let qaPending = false;
+ function tellOverlayToOpen() {
+   if (!qaWin || qaWin.isDestroyed()) return;
+-  if (qaReady) return qaWin.webContents.send('ui:quickAccess');
++  if (qaReady) {
++    qaWin.webContents.send('lib:changed', snapshot());
++    return qaWin.webContents.send('ui:quickAccess');
++  }
+   qaPending = true;
+   logLine('Quick Access: page still loading, will open as soon as it is ready');
+ }
+@@ -1576,10 +1595,19 @@ ipcMain.handle('qa:size', (_e, w, h) => {
+   } finally { qaWin.setResizable(false); }
+   return true;
+ });
++// The document load event fires before bootOverlay's async IPC reads finish.
++ipcMain.on('qa:ready', (event) => {
++  if (!qaWin || qaWin.isDestroyed() || event.sender !== qaWin.webContents) return;
++  qaReady = true;
++  if (qaPending && qaWin.isVisible()) tellOverlayToOpen();
++  qaPending = false;
++});
+ ipcMain.handle('qa:hide', () => { hideQuickAccessOverlay(); return true; });
+ // The Home button seen by RAMpage's own window (when the system-wide watcher can't
+ // read it): the same decision as everywhere else, made in one place.
+-ipcMain.on('qa:home', () => onHomePressed());
++ipcMain.on('qa:home', (event) => {
++  if (event.sender === win?.webContents || event.sender === qaWin?.webContents) padHome('renderer');
++});
+ ipcMain.handle('qa:showApp', () => { hideQuickAccessOverlay(); bringToFront(true); return true; });
+ 
+ // Dropping RAMpage to the bottom of the pile rather than minimising it: the game
+diff --git a/src/preload.js b/src/preload.js
+index 1dfe55a..60f0f0f 100644
+--- a/src/preload.js
++++ b/src/preload.js
+@@ -105,6 +105,7 @@ contextBridge.exposeInMainWorld('rampage', {
+   saverPreview: () => ipcRenderer.send('saver:preview'),
+   logoData: (url) => ipcRenderer.invoke('logo:data', url),
+   onShadPS4Rescue: (cb) => ipcRenderer.on('ui:shadps4Rescue', (_e,on) => cb(!!on)),
++  quickAccessReady: () => ipcRenderer.send('qa:ready'),
+   onQuickAccessHidden: (cb) => ipcRenderer.on('ui:qaHidden', () => cb()),
+   onPadWatch: (cb) => ipcRenderer.on('ui:padWatch', (_e, on) => cb(!!on)),
+   hideOverlay: () => ipcRenderer.invoke('qa:hide'),
+diff --git a/src/renderer/app.js b/src/renderer/app.js
+index 8a457ef..9b51077 100644
+--- a/src/renderer/app.js
++++ b/src/renderer/app.js
+@@ -24,7 +24,6 @@ const state = {
+   libView: (['list', 'grid', 'shelf'].includes(localStorage.getItem('v.libview')) ? localStorage.getItem('v.libview') : 'shelf'),
+   selectedId: null,
+   detailId: null,
+-  padWatch: false,
+   padActive: false,
+   backView: 'home',
+ };
+@@ -472,7 +471,19 @@ function renderHome() {
+   const added = sortGames(vis, 'added').slice(0, 14);
+ 
+   el.innerHTML = `
+-    <div class="hero" id="hero"></div>
++    <div class="dashboard-masthead">
++      <div class="hero" id="hero"></div>
++      <nav class="collection-tiles" aria-label="Browse collections">
++        <button class="collection-tile" data-see="all">
++          <svg aria-hidden="true"><use href="#i-grid"/></svg>
++          <span><strong>Game library</strong><small>${vis.length} ${vis.length === 1 ? 'game' : 'games'}</small></span>
++        </button>
++        <button class="collection-tile" data-see="favorites">
++          <svg aria-hidden="true"><use href="#i-star-o"/></svg>
++          <span><strong>Favourites</strong><small>${favs.length} ${favs.length === 1 ? 'game' : 'games'}</small></span>
++        </button>
++      </nav>
++    </div>
+     ${recent.length && state.lib.settings.showContinuePlaying !== false
+       ? shelf('Continue playing', 'Pick up where you left off', recent.slice(0, 12).map((g) => cardHtml(g, 'wide')).join(''), 'wide', 'recent') : ''}
+     ${favs.length ? shelf('Favourites', `${favs.length} game${favs.length === 1 ? '' : 's'}`, favs.map((g) => cardHtml(g)).join(''), 'portrait', 'favorites') : ''}
+@@ -538,7 +549,12 @@ function renderHero(step = 0) {
+ function scheduleHero() {
+   clearTimeout(HERO.timer);
+   if (HERO.held || HERO.ids.length < 2 || state.view !== 'home' || state.mode !== 'desktop') return;
+-  HERO.timer = setTimeout(() => renderHero(1), 7000);
++  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
++  HERO.timer = setTimeout(() => {
++    const hero = $('#hero');
++    if (hero?.matches(':focus-within') || hero?.querySelector('.focus')) return scheduleHero();
++    renderHero(1);
++  }, 7000);
+ }
+ function heroStep(n) { HERO.held = false; renderHero(n); }
+ function shelf(title, sub, inner, cls, link) {
+@@ -2800,6 +2816,10 @@ function bindDesktop() {
+     const see = t.closest('[data-see]');
+     if (see) {
+       const k = see.dataset.see;
++      if (see.classList.contains('collection-tile')) {
++        state.query = '';
++        $('#search').value = '';
++      }
+       state.source = null;
+       state.filter = k === 'recent' ? 'recent' : k === 'favorites' ? 'favorites' : 'all';
+       state.sort = k === 'recent' ? 'recent' : k === 'added' ? 'added' : k === 'favorites' ? 'fav' : state.sort;
+@@ -3306,6 +3326,7 @@ function drawQuickAccessHead() {
+ function drawQuickAccess() {
+   const bar = $('#qa-bar');
+   if (!bar) return;
++  const previous = bar.querySelector('.focus')?.dataset.qa;
+   drawQuickAccessHead();
+   bar.innerHTML = qaItems().map((it) => {
+     const confirming = QA.confirm === it.key;
+@@ -3321,6 +3342,12 @@ function drawQuickAccess() {
+       <small>${confirming ? 'Press again to confirm' : it.sub}</small>
+     </button>`;
+   }).join('');
++  if (QA.open) {
++    const enabled = $$('button:not(:disabled)', bar);
++    const selected = enabled.find((button) => button.dataset.qa === previous) || enabled[0];
++    if (QA.confirm !== selected?.dataset.qa) QA.confirm = null;
++    setFocus(selected, { sound: false });
++  }
+   if (OVERLAY) {
+     // Measured again once fonts and cover art have settled, so nothing is cut off.
+     requestAnimationFrame(fitOverlayWindow);
+@@ -3345,33 +3372,31 @@ function fitOverlayWindow() {
+ 
+ function toggleQuickAccess(on = !QA.open) {
+   const el = $('#qa');
+-  if (!el) return;
++  if (!el || on === QA.open) return;
+   QA.open = on;
+   QA.confirm = null;
+   $('#splash')?.classList.toggle('qa-open', on);
+   if (on) {
+-    drawQuickAccess();
++    QA.saved = BP.focusKey;
++    QA.opener = document.activeElement;
+     el.hidden = false;
+-    requestAnimationFrame(() => el.classList.add('on'));
++    drawQuickAccess();
++    requestAnimationFrame(() => { if (QA.open) el.classList.add('on'); });
+     sfx('open');
+-    if (OVERLAY) {
+-      $$('#qa .focus').forEach((e) => e.classList.remove('focus'));
+-      setFocus($('#qa-bar [data-nav]'), { sound: false });
+-    } else if (state.mode === 'bigpicture') {
+-      QA.saved = BP.focusKey;
+-      $$('#bigpicture .focus').forEach((e) => e.classList.remove('focus'));
+-      setFocus($('#qa-bar [data-nav]'), { sound: false });
+-    } else {
+-      // Desktop view, but the bar may well have been opened by a controller.
+-      $$('#qa .focus').forEach((e) => e.classList.remove('focus'));
+-      setFocus($('#qa-bar [data-nav]'), { sound: false });
+-    }
+   } else {
+     el.classList.remove('on');
+     setTimeout(() => { if (!QA.open) el.hidden = true; }, 220);
+     $$('#qa .focus').forEach((e) => e.classList.remove('focus'));
+-    if (OVERLAY) setTimeout(() => api.hideOverlay?.(), 180);
+-    else if (state.mode === 'bigpicture') restoreFocus(QA.saved);
++    if (OVERLAY) {
++      api.hideOverlay?.();
++    } else {
++      if (QA.refreshOnClose) {
++        QA.refreshOnClose = false;
++        if (state.mode === 'bigpicture') renderBP(); else renderDesktop();
++      }
++      if (state.mode === 'bigpicture') restoreFocus(QA.saved);
++      else if (QA.opener?.isConnected) QA.opener.focus({ preventScroll: true });
++    }
+     sfx('back');
+   }
+   renderHints();
+@@ -3384,7 +3409,6 @@ async function qaActivate(key) {
+   if ((key === 'shutdown' || key === 'sleep') && QA.confirm !== key) {
+     QA.confirm = key;
+     drawQuickAccess();
+-    if (state.mode === 'bigpicture') setFocus($(`[data-key="qa:${key}"]`), { sound: false });
+     return;
+   }
+   QA.confirm = null;
+@@ -3393,6 +3417,28 @@ async function qaActivate(key) {
+     toggleQuickAccess(false);
+     return launch(id);
+   }
++  if (['stop', 'pad-off', 'sleep', 'shutdown'].includes(key)) {
++    QA.busy = true;
++    try {
++      const live = state.lib.games.find((g) => g.runState);
++      const result = key === 'stop' ? await api.stopGame(live?.id)
++        : key === 'pad-off' ? await api.disconnectPad() : await api.power(key);
++      if (!result?.ok) throw new Error(result?.error || 'Action could not be completed');
++      toggleQuickAccess(false);
++      if (key === 'stop') toast(`Closed ${live?.name || 'the game'}`);
++      if (key === 'pad-off') toast('Controller turned off');
++    } catch (error) {
++      if (QA.open) {
++        drawQuickAccess();
++        const status = $('.qa-hint');
++        status.setAttribute('role', 'status');
++        status.textContent = error.message || 'Action could not be completed';
++      }
++    } finally {
++      QA.busy = false;
++    }
++    return;
++  }
+   switch (key) {
+     case 'resume': return toggleQuickAccess(false);
+     case 'resume-shadps4': {
+@@ -3409,34 +3455,13 @@ async function qaActivate(key) {
+     case 'show-app': QA.open = false; $('#qa').classList.remove('on'); return api.showAppWindow?.();
+     case 'exit-bp': toggleQuickAccess(false); return setMode('desktop');
+     case 'enter-bp': toggleQuickAccess(false); return setMode('bigpicture');
+-    case 'stop': {
+-      QA.busy = true;
+-      const live = state.lib.games.find((g) => g.runState);
+-      const r = await api.stopGame(live?.id);
+-      QA.busy = false;
+-      toggleQuickAccess(false);
+-      return toast(r.ok ? `Closed ${live?.name || 'the game'}` : (r.error || 'Could not close the game'), !r.ok);
+-    }
+-    case 'pad-off': {
+-      QA.busy = true;
+-      const r = await api.disconnectPad();
+-      QA.busy = false;
+-      toggleQuickAccess(false);
+-      return toast(r.ok ? 'Controller turned off' : (r.error || 'Could not disconnect the controller'), !r.ok);
+-    }
+     case 'pad-on': {
+       BP.ignoredPads.clear();
+       drawQuickAccess();
+       const n = [...(navigator.getGamepads?.() || [])].filter(Boolean).length;
+       return toast(n ? `${n} controller${n === 1 ? '' : 's'} connected` : 'No controller found — press a button on your pad to wake it up');
+     }
+-    case 'sleep': case 'shutdown': {
+-      QA.busy = true;
+-      const r = await api.power(key);
+-      QA.busy = false;
+-      if (!r.ok) { toggleQuickAccess(false); return toast(r.error || 'That didn\'t work', true); }
+-      return;
+-    }
++
+   }
+ }
+ 
+@@ -3447,7 +3472,7 @@ async function qaActivate(key) {
+ const DESKTOP_NAV = [
+   '#tabs button', '#libview button', '#sort', '#btn-bp', '#btn-settings', '#btn-scan',
+   '#filters li', '#sources li', '#side-list li', '#btn-add', '#btn-bmc', '#fav-arrange',
+-  '.card', '.lrow', '.hero-actions button', '.shelf .link', '.hero-arrow', '.hero-dot',
++  '.card', '.lrow', '.hero-actions button', '.collection-tile', '[data-quick-access]', '.shelf .link', '.hero-arrow', '.hero-dot',
+   '.play-btn', '.ghost-btn', '.actions-list button', '.pane-title .play-btn', '.shot',
+ ].join(',');
+ 
+@@ -3487,10 +3512,10 @@ function deskBack() {
+ }
+ 
+ function navEls() {
++  if (QA.open || OVERLAY) return $$('#qa-bar [data-nav]:not(:disabled)');
+   // A dialog takes the controller while it is open, wherever we were before.
+   const dialog = !OVERLAY && $('#modal-root .modal');
+   if (dialog) return $$('button, [data-wiz], [data-move], [data-pick], input, select', dialog).filter((e) => !e.disabled && e.offsetParent !== null);
+-  if (QA.open || OVERLAY) return $$('[data-nav]', $('#qa-bar') || document).filter((e) => !e.disabled);
+   if (state.mode === 'desktop') {
+     return $$(DESKTOP_NAV, $('#desktop') || document)
+       .filter((e) => !e.disabled && e.offsetParent !== null && !e.closest('[hidden]'));
+@@ -3498,6 +3523,7 @@ function navEls() {
+   return $$('[data-nav]', (BP.menu ? $('#bp-menu') : $('#bp-main')) || document).filter((e) => !e.disabled);
+ }
+ function focused() {
++  if (QA.open || OVERLAY) return $('#qa-bar .focus');
+   return (OVERLAY ? null : ($('#modal-root .focus') || $('#bigpicture .focus') || $('#desktop .focus'))) || $('#qa .focus');
+ }
+ 
+@@ -3507,6 +3533,16 @@ function setFocus(el, { sound = true, smooth = true } = {}) {
+   if (prev === el) return;
+   prev?.classList.remove('focus');
+   el.classList.add('focus');
++  if (el.closest('#qa-bar')) {
++    if (QA.confirm && QA.confirm !== el.dataset.qa) {
++      QA.confirm = null;
++      drawQuickAccess();
++      return;
++    }
++    el.focus({ preventScroll: true });
++    el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
++    return;
++  }
+   if (!BP.menu) BP.focusKey = el.dataset.key;
+   if (el.dataset.group) BP.groupMem[el.dataset.group] = el.dataset.key;
+   if (sound && prev) sfx('move');
+@@ -3757,15 +3793,23 @@ window.addEventListener('keydown', (e) => {
+   if (splashOpen() && !QA.open && ['Escape', 'Backspace', 'Enter', ' '].includes(e.key)) { e.preventDefault(); return hideSplash(); }
+   if (e.key === 'Home' && !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '')) {
+     e.preventDefault();
+-    return toggleQuickAccess();
++    if (!e.repeat) toggleQuickAccess();
++    return;
+   }
+   if (QA.open) {
++    if (e.key === 'Tab') {
++      e.preventDefault();
++      const items = navEls();
++      const index = items.indexOf(focused());
++      return setFocus(items[(index + (e.shiftKey ? -1 : 1) + items.length) % items.length]);
++    }
+     if (e.key === 'Escape' || e.key === 'Backspace') { e.preventDefault(); return toggleQuickAccess(false); }
+-    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); return qaActivate(focused()?.dataset.qa); }
++    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); if (!e.repeat) qaActivate(focused()?.dataset.qa); return; }
+     if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) {
+       e.preventDefault();
+       return move(e.key.replace('Arrow', '').toLowerCase());
+     }
++    return;
+   }
+   // The floating bar is a window of its own: nothing else on this page applies.
+   if (OVERLAY) return;
+@@ -3852,23 +3896,19 @@ function pollPads(now) {
+   // the Game Bar's by default, and an application never sees the press. Holding the
+   // two small buttons together does the same thing and is always available.
+   const chord = pressed.view && pressed.start;
+-  // While a game is playing the main process reads the pad for the whole system; if
+-  // this window answered the same press too, the bar would open and shut again.
+-  // Either way the main process decides where Quick Access appears (over a running
+-  // game, or inside RAMpage), so a press means the same thing however it arrived.
+-  const home = () => (OVERLAY ? toggleQuickAccess() : api.homePressed ? api.homePressed() : toggleQuickAccess());
+-  if (!state.padWatch) {
+-    if (edge('guide') && document.hasFocus()) home();
+-    if (chord && !pad.chord && document.hasFocus()) {
+-      pad.chord = true;
+-      if (BP.menu) toggleMenu(false);
+-      home();
+-    } else if (!chord) {
+-      pad.chord = false;
+-    }
+-  } else {
+-    pad.chord = chord;
+-    edge('guide');
++  // Some controllers expose Guide only to Chromium. Forward its edge even
++  // when the native watcher is running; main pairs reports from both readers.
++  const guideDown = edge('guide');
++  const chordDown = chord && !pad.chord;
++  pad.chord = chord;
++  if ((guideDown || chordDown) && document.hasFocus()) {
++    if (BP.menu) toggleMenu(false);
++    api.homePressed();
++  }
++  if (chord || guideDown) {
++    edge('view');
++    edge('start');
++    return requestAnimationFrame(pollPads);
+   }
+   if (QA.open && document.hasFocus()) {
+     if (edge('up', true)) move('up');
+@@ -3995,6 +4035,11 @@ function onLibrary(data) {
+   scheduleMirror();
+   updateSaveStatus();
+   updateSaveBanner();
++  if (QA.open) {
++    QA.refreshOnClose = true;
++    drawQuickAccess();
++    return;
++  }
+   if (state.mode === 'desktop') renderDesktop();
+   else if (!BP.menu) {
+     const keep = focused()?.dataset.key;
+@@ -4009,7 +4054,7 @@ async function bootOverlay() {
+   appInfo = await api.info();
+   state.lib = await api.getLibrary();
+   api.onLibrary((d) => { state.lib = d; if (QA.open) drawQuickAccess(); });
+-  api.onQuickAccess?.(async () => { state.lib = await api.getLibrary(); toggleQuickAccess(true); });
++  api.onQuickAccess?.(() => toggleQuickAccess(true));
+   // The main process can hide this window without going through the page, and a page
+   // that still believes it is open skips redrawing itself the next time it is shown.
+   api.onQuickAccessHidden?.(() => {
+@@ -4033,7 +4078,7 @@ async function bootOverlay() {
+   });
+   addEventListener('resize', () => requestAnimationFrame(fitOverlayWindow));
+   requestAnimationFrame(pollPads);
+-  toggleQuickAccess(true);
++  api.quickAccessReady();
+ }
+ 
+ // The opening titles: the brand lockup assembling itself, then handing over to the
+@@ -4206,6 +4251,9 @@ async function bootSaver() {
+   if (SAVER) return bootSaver();
+   if (OVERLAY) return bootOverlay();
+   bindDesktop();
++  for (const button of $$('[data-quick-access]')) {
++    button.addEventListener('click', () => toggleQuickAccess(true));
++  }
+   bindDrop();
+   api.onMode((m) => setMode(m));
+   appInfo = await api.info();
+@@ -4224,7 +4272,6 @@ async function bootSaver() {
+     if (b && !b.disabled) { setFocus(b, { sound: false }); return qaActivate(b.dataset.qa); }
+     if (e.target.id === 'qa') toggleQuickAccess(false);
+   });
+-  api.onPadWatch?.((on) => { state.padWatch = on; });
+   api.onShadPS4Rescue?.((on) => { QA.shadRescue = on; if (QA.open) drawQuickAccess(); });
+   // The Home button pressed while RAMpage itself is in front: open or close it here.
+   api.onQuickAccessToggle?.(() => toggleQuickAccess());
+@@ -4234,8 +4281,6 @@ async function bootSaver() {
+     // than assume what is on screen is still right.
+     if (!QA.open) return toggleQuickAccess(true);
+     drawQuickAccess();
+-    $$('#qa .focus').forEach((e) => e.classList.remove('focus'));
+-    setFocus($('#qa-bar [data-nav]'), { sound: false });
+     requestAnimationFrame(fitOverlayWindow);
+   });
+   api.onLibrary(onLibrary);
+diff --git a/src/renderer/index.html b/src/renderer/index.html
+index d544378..e6efe33 100644
+--- a/src/renderer/index.html
++++ b/src/renderer/index.html
+@@ -5,6 +5,7 @@
+   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' https: file: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'none'" />
+   <title>RAMpage</title>
+   <link rel="stylesheet" href="styles.css" />
++<link rel="stylesheet" href="dashboard.css">
+ </head>
+ <body class="mode-desktop">
+   <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+@@ -68,6 +69,7 @@
+         </label>
+         <button class="icon-btn" id="btn-scan" title="Rescan installed games"><svg><use href="#i-refresh"/></svg></button>
+         <button class="bp-btn" id="btn-bp" title="Big Screen (F11)"><svg><use href="#i-tv"/></svg>Big Screen</button>
++        <button class="icon-btn" data-quick-access title="Quick Access (Home)" aria-label="Quick Access"><svg aria-hidden="true"><use href="#i-home"/></svg></button>
+         <button class="icon-btn" id="btn-settings" title="Settings"><svg><use href="#i-gear"/></svg></button>
+       </div>
+       <div class="win-ctrls">
+@@ -146,6 +148,7 @@
+       <div class="bp-top-right">
+         <button class="bp-now" id="bp-now" hidden></button>
+         <div class="bp-clock" id="bp-clock"></div>
++        <button class="bp-tab-icon" data-quick-access title="Quick Access (Home)" aria-label="Quick Access"><svg aria-hidden="true"><use href="#i-home"/></svg></button>
+         <button class="bp-tab-icon" data-bp="settings" title="Settings" aria-label="Settings"><svg><use href="#i-gear"/></svg></button>
+       </div>
+     </header>
