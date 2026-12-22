@@ -132,7 +132,14 @@
 #bigpicture .bp-seg { border-radius: 9px; background: #0f191de8; box-shadow: inset 0 0 0 1px var(--line-2); }
 #bigpicture .bp-seg button { border-radius: 6px; }
 #bigpicture .bp-seg button.active { color: #102318; background: var(--green); box-shadow: none; }
-#bigpicture .bp-feature { height: clamp(196px, 31vh, 380px); }
+/* The kicker, logo, wrapping metadata and description share this space.
+   Keep the usual banner height, but let taller combinations grow downwards. */
+#bigpicture .bp-feature {
+  height: auto;
+  min-height: clamp(196px, 31vh, 380px);
+  padding-top: 12px;
+}
+.bp-feature .feature-kicker { flex-wrap: wrap; row-gap: 4px; }
 .bp-feature h1 { letter-spacing: -.04em; }
 .bp-feature .meta span { background: #0c171bd9; border-radius: 5px; }
 #bigpicture .bp-shelf h2 { font-size: clamp(20px, 1.5vw, 30px); color: var(--text); }
